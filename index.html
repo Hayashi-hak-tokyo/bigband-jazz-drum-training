@@ -8,7 +8,6 @@
 <script src="https://unpkg.com/react@18/umd/react.production.min.js" crossorigin></script>
 <script src="https://unpkg.com/react-dom@18/umd/react-dom.production.min.js" crossorigin></script>
 <script src="https://unpkg.com/@babel/standalone@7/babel.min.js"></script>
-<script src="https://cdnjs.cloudflare.com/ajax/libs/lucide/0.263.1/umd/lucide.min.js"></script>
 <script src="https://cdnjs.cloudflare.com/ajax/libs/tone/14.8.49/Tone.js"></script>
 <script src="https://cdn.jsdelivr.net/npm/vexflow@4.2.2/build/cjs/vexflow.js"></script>
 </head>
@@ -16,48 +15,428 @@
 <div id="root"></div>
 
 <script type="text/babel">
-const { useState, useEffect, useRef, useCallback } = React;
+const { useState, useEffect, useRef, useCallback, useMemo } = React;
 
-// --- Lucide Icons ---
-const Play = ({ size = 24, className = "" }) => <i data-lucide="play" width={size} height={size} className={className}></i>;
-const Square = ({ size = 24, className = "" }) => <i data-lucide="square" width={size} height={size} className={className}></i>;
-const RefreshCw = ({ size = 24, className = "" }) => <i data-lucide="refresh-cw" width={size} height={size} className={className}></i>;
+// --- Icons (インラインSVG。lucideのDOM置き換えがReactと衝突するのを避ける) ---
+const Icon = ({ size = 24, className = "", children }) => (
+<svg width={size} height={size} viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" className={className}>{children}</svg>
+);
+const Play = (p) => <Icon {...p}><polygon points="5 3 19 12 5 21 5 3" /></Icon>;
+const Square = (p) => <Icon {...p}><rect x="3" y="3" width="18" height="18" rx="2" /></Icon>;
+const RefreshCw = (p) => <Icon {...p}><path d="M3 12a9 9 0 0 1 9-9 9.75 9.75 0 0 1 6.74 2.74L21 8" /><path d="M21 3v5h-5" /><path d="M21 12a9 9 0 0 1-9 9 9.75 9.75 0 0 1-6.74-2.74L3 16" /><path d="M8 16H3v5" /></Icon>;
 
-// --- Main App Component ---
+const Toggle = ({ checked, onChange, label }) => (
+<label className="flex items-center cursor-pointer">
+<input type="checkbox" checked={checked} onChange={onChange} className="sr-only peer" />
+<div className="w-11 h-6 bg-stone-200 peer-focus:outline-none rounded-full peer peer-checked:after:translate-x-full peer-checked:after:border-white after:content-[''] after:absolute after:top-[2px] after:left-[2px] after:bg-white after:border-stone-300 after:border after:rounded-full after:h-5 after:w-5 after:transition-all peer-checked:bg-stone-700 relative"></div>
+<span className="ml-3 text-sm font-medium text-stone-600">{label}</span>
+</label>
+);
+
+// ===================================================================
+// 譜面生成ロジック（純粋関数）
+// ===================================================================
+// データ構造:
+//   1拍 = { kind: "time" } | { kind: "fill", pat: "FILL_3_S" など } | { kind: "hit", slots: [s0, s1] }
+//   slots は 8分(スイング)単位: s0 = 表, s1 = ウラ
+//   slot = null(休符) | { t:"A", len:"S"|"L", dur:8分の個数, hand } (アタック)
+//        | { t:"H" } (ロングの伸ばし＝タイ) | { t:"K" } (ウラのヒット直前のキック)
+
+// ビッグバンドの定番フィギュア辞書
+// ev: [開始拍からの8分オフセット, "S"(ショート) または ロングの長さ(8分の個数)]
+const FIGURES = [
+// Lv1: 単発
+{ name: "1",          ev: [[0, "S"]],                     w: 3, lvl: 1 },
+{ name: "&",          ev: [[1, "S"]],                     w: 3, lvl: 1 },
+{ name: "1~",         ev: [[0, 2]],                       w: 2, lvl: 1 },
+{ name: "1~~",        ev: [[0, 4]],                       w: 2, lvl: 1 },
+{ name: "1~~~~",      ev: [[0, 8]],                       w: 1, lvl: 1 },
+{ name: "&~ (push)",  ev: [[1, 3]],                       w: 3, lvl: 1 },
+{ name: "&~~ (push)", ev: [[1, 5]],                       w: 1, lvl: 1 },
+{ name: "1~. (ウラで切る)", ev: [[0, 3]],                  w: 2, lvl: 1 },
+{ name: "&~~ (ウラで切る)", ev: [[1, 4]],                  w: 1, lvl: 1 },
+// Lv2: 2音
+{ name: "& 1",        ev: [[1, "S"], [2, "S"]],           w: 3, lvl: 2 },
+{ name: "& 1~",       ev: [[1, "S"], [2, 4]],             w: 3, lvl: 2 },
+{ name: "Charleston", ev: [[0, 3], [3, "S"]],             w: 2, lvl: 2 },
+{ name: "1 &2",       ev: [[0, "S"], [3, "S"]],           w: 2, lvl: 2 },
+{ name: "& &",        ev: [[1, "S"], [3, "S"]],           w: 2, lvl: 2 },
+{ name: "& &~",       ev: [[1, "S"], [3, 3]],             w: 2, lvl: 2 },
+{ name: "1 2",        ev: [[0, "S"], [2, "S"]],           w: 2, lvl: 2 },
+// Lv3: 3音以上
+{ name: "1 2 3~",     ev: [[0, "S"], [2, "S"], [4, 4]],   w: 1, lvl: 3 },
+{ name: "& & &~",     ev: [[1, "S"], [3, "S"], [5, 3]],   w: 1, lvl: 3 },
+{ name: "& 2 &",      ev: [[1, "S"], [2, "S"], [3, "S"]], w: 1, lvl: 3 },
+{ name: "1 & &",      ev: [[0, "S"], [1, "S"], [3, "S"]], w: 1, lvl: 3 },
+{ name: "& 1 &~",     ev: [[1, "S"], [2, "S"], [3, 3]],   w: 1, lvl: 3 },
+];
+
+// シード付き乱数（同じ譜面ならモードを切り替えても同じ答えを出すため）
+function mulberry32(a) {
+return function () {
+a |= 0; a = a + 0x6D2B79F5 | 0;
+let t = Math.imul(a ^ a >>> 15, 1 | a);
+t = t + Math.imul(t ^ t >>> 7, 61 | t) ^ t;
+return ((t ^ t >>> 14) >>> 0) / 4294967296;
+};
+}
+const pickWeighted = (arr, rnd) => {
+const total = arr.reduce((s, x) => s + x.w, 0);
+let r = rnd() * total;
+for (const x of arr) { r -= x.w; if (r < 0) return x; }
+return arr[arr.length - 1];
+};
+
+// 「完成形（Many）」の譜面を作る。Number of Hits はここから間引くだけなので曲の形は変わらない
+function generateMaster(seed = Math.floor(Math.random() * 2147483647)) {
+const rnd = mulberry32(seed);
+const ri = (a, b) => a + Math.floor(rnd() * (b - a + 1));
+let best = null;
+
+for (let tries = 0; tries < 30; tries++) {
+const placed = []; // { r0, fb, lb, events, seed, rank }
+const target = 6;
+
+for (let f = 0; f < target; f++) {
+for (let a = 0; a < 150; a++) {
+const fig = pickWeighted(FIGURES, rnd);
+const firstOff = fig.ev[0][0];
+let sb;
+// ウラ始まりのフィギュアは4拍目に置いて「小節をまたぐプッシュ」を作りやすくする
+if (firstOff === 1 && rnd() < 0.45) sb = 3 + 4 * ri(0, 7);
+else sb = ri(2, 31);
+
+const events = fig.ev.map(([o, l]) => ({ s: sb * 2 + o, len: l === "S" ? "S" : "L", dur: l === "S" ? 1 : l }));
+const lastAbs = Math.max(...events.map(e => e.s + e.dur - 1));
+if (lastAbs > 63) continue;
+const fb = Math.floor(events[0].s / 2);
+const lb = Math.floor(lastAbs / 2);
+// フィギュアの前に空ける拍数。ときどき1拍だけにして「フレーズの中の短い穴」を作る
+const gap = rnd() < 0.35 ? 1 : 2;
+const r0 = Math.max(0, fb - gap);
+
+// 自分の[前スペース+本体]が他の本体と重ならない & 自分の本体が他の前スペースに入らない
+const clash = placed.some(p => (r0 <= p.lb && p.fb <= lb) || (fb <= p.fb - 1 && p.r0 <= lb));
+if (clash) continue;
+
+events.forEach(e => { e.hand = e.len === "L" ? "R" : (rnd() < 0.5 ? "R" : "L"); });
+placed.push({ r0, fb, lb, events, seed: ri(1, 2147483646), rank: rnd(), name: fig.name });
+break;
+}
+}
+
+if (!best || placed.length > best.length) best = placed;
+if (placed.length >= target) break;
+}
+
+return { seed, figures: best.map(({ events, seed, rank, name }) => ({ events, seed, rank, name })) };
+}
+
+// Number of Hits に応じて、完成形から間引き＆簡略化
+//  Many  : 全フィギュアそのまま
+//  Normal: 4つに間引き、3音以上のフィギュアは「主音＋直前の1音」に
+//  Few   : 3つに間引き、各フィギュアを主音（一番長い音）だけに
+function deriveBeats(master, numHitsMode) {
+const sorted = [...master.figures].sort((a, b) => a.rank - b.rank);
+const n = numHitsMode === "Few" ? 3 : numHitsMode === "Normal" ? 4 : sorted.length;
+const chosen = sorted.slice(0, Math.min(n, sorted.length));
+
+const slots = new Array(64).fill(null);
+const seeds = {};
+chosen.forEach(f => {
+let ev = f.events;
+const anchor = ev.reduce((bi, e, i) => (e.dur > ev[bi].dur ? i : bi), 0);
+if (numHitsMode === "Few") ev = [ev[anchor]];
+else if (numHitsMode === "Normal" && ev.length >= 3) ev = anchor > 0 ? [ev[anchor - 1], ev[anchor]] : [ev[0], ev[1]];
+ev.forEach(e => {
+slots[e.s] = { t: "A", len: e.len, dur: e.dur, hand: e.hand };
+for (let k = 1; k < e.dur; k++) slots[e.s + k] = { t: "H" };
+});
+seeds[Math.floor(ev[0].s / 2)] = f.seed;
+});
+
+const beats = [];
+for (let b = 0; b < 32; b++) {
+const s0 = slots[b * 2], s1 = slots[b * 2 + 1];
+if (s0 || s1) {
+const beat = { kind: "hit", slots: [s0, s1] };
+if (seeds[b] !== undefined) beat.seed = seeds[b];
+beats.push(beat);
+} else beats.push({ kind: "time" });
+}
+return beats;
+}
+
+// 6連・12連のバリエーション（手順）とオーケストレーション
+const ORCH_MAP = {
+"RLRLRL": ["T1", "S", "T2", "S", "T1", "S"],
+"RLRLLR": ["S", "T1", "T2", "S", "S", "T1"],
+"RLLRLL": ["T1", "S", "S", "T2", "S", "S"],
+"RLLRRL": ["T1", "S", "S", "S", "S", "T1"],
+"RLRRLL": ["S", "T1", "S", "S", "S", "S"],
+"RLRRLK": ["T1", "S", "S", "S", "S", "K"],
+"RRLRLL": ["T1", "T1", "S", "T2", "S", "S"],
+"RRLLRL": ["T1", "T1", "S", "S", "T2", "S"],
+"RLRRKK": ["T1", "S", "T2", "T2", "K", "K"],
+"RLRLLK": ["T1", "S", "T2", "S", "S", "K"],
+"RRLLRRLLRRLL": ["T1", "T1", "S", "S", "T2", "T2", "S", "S", "T1", "T1", "S", "S"],
+"KKLLKKLLKKLL": ["K", "K", "S", "S", "K", "K", "S", "S", "K", "K", "S", "S"],
+"RRKKRRKKRRKK": ["T1", "T1", "K", "K", "T2", "T2", "K", "K", "T1", "T1", "K", "K"]
+};
+
+// FILL_6_ / FILL_12_ の1拍分（3音）の楽器と手順
+function tupletBeat(pattern) {
+const parts = pattern.split("_");
+const variant = parts[2];
+const partNum = parseInt(parts[3], 10);
+const type = parts[4];
+const notesArr = type === "S"
+? variant.split("").map(c => c === "K" ? "K" : "S")
+: (ORCH_MAP[variant] || variant.split("").map(c => c === "K" ? "K" : "S"));
+const start = (partNum - 1) * 3;
+return { inst: notesArr.slice(start, start + 3), sticking: variant.split("").slice(start, start + 3) };
+}
+
+// フィルの最後の一打が右手かどうか
+function fillEndsWithRight(beat) {
+if (!beat || beat.kind !== "fill") return false;
+const p = beat.pat;
+if (p === "FILL_3_S" || p === "FILL_3_T") return true;
+if (p.startsWith("FILL_6_") || p.startsWith("FILL_12_")) {
+const st = tupletBeat(p).sticking;
+return st[st.length - 1] === "R";
+}
+return false;
+}
+
+// mode: Hits = 譜面に書いてあることだけ
+//       Basic = セットアップ ＋ ロング中はタイムを続ける
+//       Advanced = Basic と同じセットアップの前にフィルを足す ＋ ロングのカットオフを打つ
+function applyFills(base, mode, seed = 1) {
+const seq = JSON.parse(JSON.stringify(base));
+const flatOf = (s) => {
+const f = [];
+s.forEach(b => { f.push(b.kind === "hit" ? b.slots[0] : null, b.kind === "hit" ? b.slots[1] : null); });
+return f;
+};
+
+for (let i = 0; i < 32; i++) {
+// フィギュアの先頭拍（直前が hit でない hit 拍）
+if (base[i].kind !== "hit" || (i > 0 && base[i - 1].kind === "hit")) continue;
+const firstUp = !base[i].slots[0];
+
+// フィギュアごとの固定乱数。乱数を引く順番と回数をモードに依らず固定することで、
+// Basic のセットアップ ＝ Advanced のフィルの最後、という積み上げ構造になる
+const rnd = mulberry32(base[i].seed !== undefined ? base[i].seed : (seed + i * 7919));
+const basicLen = firstUp ? (rnd() < 0.5 ? 1 : 2) : 2;
+const advLen = rnd() < 0.5 ? 3 : 4;
+const picks = [];
+for (let j = 1; j <= 4; j++) {
+const r1 = rnd(), r2 = rnd();
+if (j === 1 && !firstUp) {
+if (r1 < 0.6) picks.push("SETUP_KICK_4");
+else if (r1 < 0.9) picks.push(r2 < 0.5 ? "SETUP_SK_88" : "SETUP_TK_88");
+else picks.push(r2 < 0.5 ? "SETUP_SSK_3" : "SETUP_TTK_3");
+} else {
+const fills = ["FILL_88_S", "FILL_88_T", "FILL_88_K", "FILL_3_S", "FILL_3_T"];
+// 8分ウラへのセットアップは左手(L)で入れて右のアクセントに繋ぐ
+if (j === 1 && firstUp) fills.push("SETUP_8R8_L");
+picks.push(fills[Math.floor(r1 * fills.length)]);
+}
+}
+const pickup = rnd() < 0.35;
+const holeR = rnd();
+
+// 前のキメとの間が1拍だけの「穴」か
+const oneBeatHole = i >= 2 && base[i - 1].kind === "time" && base[i - 2].kind === "hit";
+
+if (mode === "Advanced" && oneBeatHole && holeR < 0.75) {
+// Advanced: キメとキメの間の1拍を3連で埋めて、次のキメにつなぐ
+seq[i - 1] = { kind: "fill", pat: holeR < 0.4 ? "FILL_3_S" : "FILL_3_T" };
+} else {
+const fillLen = mode === "Basic" ? basicLen : mode === "Advanced" ? advLen : 0;
+for (let j = 1; j <= fillLen; j++) {
+const pos = i - j;
+if (pos < 0 || base[pos].kind !== "time") break;
+seq[pos] = { kind: "fill", pat: picks[j - 1] };
+}
+}
+
+// ウラ始まりのフィギュア: 表拍にキックを置いて拾う（例: 4拍目キック → 4拍目ウラでヒット）
+if (firstUp && mode !== "Hits" && pickup) {
+seq[i].slots[0] = { t: "K" };
+}
+}
+
+// Advanced: ロングの切り（カットオフ）が拍頭のタイムに来たら印を付ける
+if (mode === "Advanced") {
+const f = flatOf(seq);
+for (let g = 0; g < 64; g++) {
+const s = f[g];
+if (!s || s.t !== "A" || s.len !== "L") continue;
+// 2拍半以上の長いロングは、ロール＋クレッシェンドで埋めることがある（スネア / シンバル）
+if (s.dur >= 5) {
+const rr = mulberry32(seed + g * 6151 + 9)();
+if (rr < 0.6) s.roll = rr < 0.35 ? "S" : "C";
+}
+const r = g + s.dur;
+const crnd = mulberry32(seed + g * 7907 + 3);
+const cr = crnd(), gr = crnd(), ir2 = crnd();
+const isHoldBeat = (b) => b && b.kind === "hit" && b.slots[0] && b.slots[0].t === "H";
+if (r < 64 && r % 2 === 0 && seq[r / 2].kind === "time") {
+// 切り方はフィギュアごとに固定: チョーク / スネア単音 / キック単音（スネアとキックの同時打ちはしない）
+const pat = cr < 0.4 ? "CUT_CHOKE" : cr < 0.75 ? "CUT_S" : "CUT_K";
+seq[r / 2] = { kind: "fill", pat };
+// 切りの前の拍（まだ伸ばしている拍）の3連の2・3つ目にゴーストを置いて、切りに勢いをつける
+const pb = seq[r / 2 - 1];
+if (pat !== "CUT_CHOKE" && !s.roll && isHoldBeat(pb) && pb.slots[1] && pb.slots[1].t === "H" && gr < 0.55) {
+pb.trip = [null, { t: "G", h: "r" }, { t: "G", h: "l" }];
+}
+} else if (r < 64 && r % 2 === 1 && !s.roll) {
+// ウラで切れるロング: 切りのアクセントをウラに置き、その前の3連の真ん中にゴースト
+const rb = seq[(r - 1) / 2];
+if (isHoldBeat(rb) && !rb.slots[1]) {
+rb.trip = [null, gr < 0.75 ? { t: "G", h: "l" } : null, { t: "CUT", i: ir2 < 0.7 ? "S" : "K", h: "R" }];
+}
+}
+}
+}
+
+const isFill3 = (b) => b && b.kind === "fill" && b.pat.startsWith("FILL_3_");
+
+// 3連符が4個続いた場合 → 12連（ダブルストローク等の4拍フィル）
+for (let i = 0; i <= 32 - 4; i++) {
+if (isFill3(seq[i]) && isFill3(seq[i + 1]) && isFill3(seq[i + 2]) && isFill3(seq[i + 3])) {
+const rnd = mulberry32(seed + i * 104729 + 12);
+const variants12 = ["RRLLRRLLRRLL", "KKLLKKLLKKLL", "RRKKRRKKRRKK"];
+const v = variants12[Math.floor(rnd() * variants12.length)];
+const o = rnd() < 0.5 ? "O" : "S";
+for (let k = 0; k < 4; k++) seq[i + k] = { kind: "fill", pat: `FILL_12_${v}_${k + 1}_${o}` };
+i += 3;
+}
+}
+
+// 3連符が2個続いた場合 → 6連（パラディドル等の2拍フィル）
+for (let i = 0; i <= 32 - 2; i++) {
+if (isFill3(seq[i]) && isFill3(seq[i + 1])) {
+const rnd = mulberry32(seed + i * 104729 + 6);
+const variants6 = ["RLRLRL", "RLRLLR", "RLLRLL", "RLLRRL", "RLRRLL", "RLRRLK", "RRLRLL", "RRLLRL", "RLRRKK", "RLRLLK"];
+const v = variants6[Math.floor(rnd() * variants6.length)];
+const o = rnd() < 0.5 ? "O" : "S";
+seq[i] = { kind: "fill", pat: `FILL_6_${v}_1_${o}` };
+seq[i + 1] = { kind: "fill", pat: `FILL_6_${v}_2_${o}` };
+i++;
+}
+}
+
+// ヒットの手順（左手の必然性）
+const flat = flatOf(seq);
+let prev = null;
+for (let g = 0; g < 64; g++) {
+const s = flat[g];
+if (!s || s.t !== "A") continue;
+const beat = g >> 1;
+const next = flat[g + 1];
+const isFigureStart = beat === 0 || seq[beat - 1].kind !== "hit";
+const isFirstInBeat = (g % 2 === 0) || !(flat[g - 1] && flat[g - 1].t === "A");
+
+if (s.len === "L") s.hand = "R";                                    // ロング＝クラッシュは右手
+else if (next && next.t === "A" && next.len === "L") s.hand = "L";  // 直後のロングを右で打つため左
+else if (prev && prev.idx === g - 1) s.hand = prev.hand === "R" ? "L" : "R"; // 8分連続は交互
+else if (isFigureStart && isFirstInBeat && fillEndsWithRight(seq[beat - 1])) s.hand = "L"; // 右で終わるフィルの次は左
+prev = { idx: g, hand: s.hand };
+}
+
+// キメで何を叩くか（Basic: 定番 / Advanced: バリエーション）。Hits は指示なし
+if (mode !== "Hits") {
+const f = flatOf(seq);
+for (let g = 0; g < 64; g++) {
+const s = f[g];
+if (!s || s.t !== "A") continue;
+if (mode === "Basic") {
+s.inst = s.len === "L" ? "CK" : "S";
+} else {
+const ir = mulberry32(seed + g * 4271 + 1)();
+// スネアとキックの同時打ちは避ける。クラッシュはキックかスネアのどちらかと
+s.inst = s.len === "L" ? (ir < 0.55 ? "CK" : "CS") : (ir < 0.6 ? "S" : "K");
+}
+}
+}
+
+// Advanced: ショートとショートの間を3連のゴーストで埋め、両端をアクセントにする
+//   間が3連5つ分（表 → 次の拍のウラ）なら 6ストローク（R l l r r L）、それ以外は交互打ち
+if (mode === "Advanced") {
+const f = flatOf(seq);
+const triOf = (g) => (g >> 1) * 3 + (g % 2 ? 2 : 0); // 8分スロット → 3連の位置
+const opp = (h) => (h === "R" ? "L" : "R");
+for (let g = 0; g < 64; g++) {
+const a = f[g];
+if (!a || a.t !== "A" || a.len !== "S") continue;
+// 次の音を探す（間に何もないこと）
+let k = g + 1;
+while (k < 64 && !f[k]) k++;
+if (k >= 64) continue;
+const z = f[k];
+if (z.t !== "A" || z.len !== "S") continue;
+const ta = triOf(g), tz = triOf(k);
+const gap = tz - ta;
+if (gap < 2 || gap > 5) continue;
+// ゴーストを置く拍が、キメの拍か空いたタイム拍であること
+const ghostTs = [];
+for (let t = ta + 1; t < tz; t++) ghostTs.push(t);
+if (ghostTs.some(t => { const bb = seq[Math.floor(t / 3)]; return !(bb.kind === "hit" || bb.kind === "time"); })) continue;
+if (mulberry32(seed + g * 5779 + 11)() >= 0.6) continue;
+
+const x = a.hand || "R"; // 直前の手順（交互打ちなど）を引き継ぐ
+let hands;
+if (gap === 5) hands = [opp(x), opp(x), x, x];           // 6ストローク
+else hands = ghostTs.map((_, i) => (i % 2 === 0 ? opp(x) : x)); // 交互
+z.hand = gap === 5 ? opp(x) : (hands.length % 2 === 0 ? opp(x) : x); // R l r L / R l R
+// z の直後に8分で続くショートがあれば、交互打ちを付け直す
+for (let q = k + 1; q < 64 && f[q] && f[q].t === "A" && f[q - 1] && f[q - 1].t === "A"; q++) {
+if (f[q].len === "S") f[q].hand = opp(f[q - 1].hand);
+}
+a.inst = "S"; z.inst = "S";
+ghostTs.forEach((t, i) => {
+const bi = Math.floor(t / 3);
+if (seq[bi].kind === "time") seq[bi] = { kind: "hit", slots: [null, null] };
+if (!seq[bi].trip) seq[bi].trip = [null, null, null];
+seq[bi].trip[t % 3] = { t: "G", h: hands[i].toLowerCase() };
+});
+}
+}
+
+return seq;
+}
+
+// ===================================================================
+// App
+// ===================================================================
 function App() {
 const [isLoaded, setIsLoaded] = useState(false);
 const [bpm, setBpm] = useState(120);
 const [mode, setMode] = useState("Hits");
 const [numHitsMode, setNumHitsMode] = useState("Normal");
 const [metronome, setMetronome] = useState(true);
+const [clickBackbeat, setClickBackbeat] = useState(false);
+const [countIn, setCountIn] = useState(true);
 const [loop, setLoop] = useState(true);
-const [showSticking, setShowSticking] = useState(false); // 手順表示のデフォルトはオフ
 const [backing, setBacking] = useState(true);
 const [isPlaying, setIsPlaying] = useState(false);
 
-const [baseSequence, setBaseSequence] = useState([]);
-const [sequence, setSequence] = useState([]);
+const [master, setMaster] = useState(null);
 
 const [currentBeatDisplay, setCurrentBeatDisplay] = useState("1-1");
 
 const containerRef = useRef(null);
 const synthsRef = useRef(null);
 const metronomeRef = useRef(metronome);
+const backbeatRef = useRef(clickBackbeat);
 const backingRef = useRef(backing);
 
-useEffect(() => {
-metronomeRef.current = metronome;
-}, [metronome]);
-
-useEffect(() => {
-backingRef.current = backing;
-}, [backing]);
-
-useEffect(() => {
-if (window.lucide) {
-window.lucide.createIcons();
-}
-});
+useEffect(() => { metronomeRef.current = metronome; }, [metronome]);
+useEffect(() => { backbeatRef.current = clickBackbeat; }, [clickBackbeat]);
+useEffect(() => { backingRef.current = backing; }, [backing]);
 
 useEffect(() => {
 let checkInterval = setInterval(() => {
@@ -69,190 +448,40 @@ setIsLoaded(true);
 return () => clearInterval(checkInterval);
 }, []);
 
-// ベース生成
+const stopPlayback = useCallback(() => {
+if (window.Tone) {
+Tone.Transport.stop();
+Tone.Transport.cancel();
+if (synthsRef.current) synthsRef.current.rhodes.releaseAll();
+}
+setIsPlaying(false);
+setCurrentBeatDisplay("1-1");
+}, []);
+
+// New ボタンでだけ曲（完成形）を作り直す
 const generateBaseSequence = useCallback(() => {
-let newSeq = new Array(32).fill("TIME");
+setMaster(generateMaster());
+}, []);
 
-let numHits;
-let minDistance = 4; // デフォルトでは前後のHitと4マス(1拍分)空ける
-if (numHitsMode === "Few") {
-    numHits = 3;
-} else if (numHitsMode === "Many") {
-    numHits = 8;
-    minDistance = 3; // 数が多い時は配置しやすくするため間隔制約を少し緩める
-} else {
-    numHits = Math.floor(Math.random() * 3) + 4; // Normal: 4〜6個
-}
-
-let hitPositions = [];
-let overallAttempts = 0;
-
-// 指定した数のHitが確実に配置されるように全体で再試行する
-while (hitPositions.length < numHits && overallAttempts < 10) {
-    hitPositions = [];
-    overallAttempts++;
-    for (let i = 0; i < numHits; i++) {
-        let pos;
-        let attempts = 0;
-        do {
-            pos = Math.floor(Math.random() * 30) + 2;
-            attempts++;
-        } while (
-            attempts < 50 &&
-            hitPositions.some(p => Math.abs(p - pos) < minDistance)
-        );
-        
-        if (attempts < 50) {
-            hitPositions.push(pos);
-        } else {
-            break; // 配置場所がなくなってしまったら、whileループで最初から配置し直す
-        }
-    }
-}
-
-// 万が一、配置場所が詰まってしまった場合の強制配置（フェイルセーフ）
-while (hitPositions.length < numHits) {
-    let pos = Math.floor(Math.random() * 30) + 2;
-    if (!hitPositions.includes(pos)) {
-        hitPositions.push(pos);
-    }
-}
-
-hitPositions.forEach(pos => {
-let isUpbeat = Math.random() < 0.5;
-let isLong = Math.random() < 0.5;
-// ロングのアクセントは原則右手(R)、ショートはランダム(R or L)とする
-let hand = isLong ? "R" : (Math.random() < 0.5 ? "R" : "L"); 
-newSeq[pos] = (isUpbeat ? (isLong ? "HIT_UP_LONG_" : "HIT_UP_SHORT_") : (isLong ? "HIT_DOWN_LONG_" : "HIT_DOWN_SHORT_")) + hand;
-});
-
-setBaseSequence(newSeq);
-}, [numHitsMode]);
-
-// フィルイン適用
-useEffect(() => {
-if (baseSequence.length === 0) return;
-
-let newSeq = [...baseSequence];
-
-for (let i = 0; i < 32; i++) {
-let hitType = baseSequence[i];
-if (hitType.startsWith("HIT_DOWN") || hitType.startsWith("HIT_UP")) {
-let fillLen = 0;
-if (mode === "Hits") fillLen = 0;
-else if (mode === "Basic") fillLen = hitType.startsWith("HIT_DOWN") ? 2 : (Math.random() < 0.5 ? 1 : 2);
-else fillLen = Math.floor(Math.random() * 2) + 3;
-
-for (let j = 1; j <= fillLen; j++) {
-let pos = i - j;
-if (pos >= 0 && baseSequence[pos] === "TIME") {
-if (j === 1 && hitType.startsWith("HIT_DOWN")) {
-    let r = Math.random();
-    if (r < 0.6) {
-        newSeq[pos] = "SETUP_KICK_4";
-    } else if (r < 0.9) {
-        newSeq[pos] = Math.random() < 0.5 ? "SETUP_SK_88" : "SETUP_TK_88";
-    } else {
-        newSeq[pos] = Math.random() < 0.5 ? "SETUP_SSK_3" : "SETUP_TTK_3";
-    }
-} else {
-    let fills = ["FILL_88_S", "FILL_88_T", "FILL_88_K", "FILL_3_S", "FILL_3_T"];
-
-    // 8分ウラへのセットアップは左手(L)で入れて右のアクセントに繋ぐ
-    if (j === 1 && hitType.startsWith("HIT_UP")) fills.push("SETUP_8R8_L");
-
-    newSeq[pos] = fills[Math.floor(Math.random() * fills.length)];
-}
-}
-}
-}
-}
-
-// 3連符が4個続いた場合に12連符（ダブルストローク等の4拍フィル）に置き換え
-for (let i = 0; i <= 32 - 4; i++) {
-if (newSeq[i] && newSeq[i].startsWith("FILL_3_") && 
-    newSeq[i+1] && newSeq[i+1].startsWith("FILL_3_") &&
-    newSeq[i+2] && newSeq[i+2].startsWith("FILL_3_") &&
-    newSeq[i+3] && newSeq[i+3].startsWith("FILL_3_")) {
-    
-    const variants12 = ["RRLLRRLLRRLL", "KKLLKKLLKKLL", "RRKKRRKKRRKK"];
-    const v = variants12[Math.floor(Math.random() * variants12.length)];
-    const isOrch = Math.random() < 0.5 ? "O" : "S";
-    
-    newSeq[i]   = `FILL_12_${v}_1_${isOrch}`;
-    newSeq[i+1] = `FILL_12_${v}_2_${isOrch}`;
-    newSeq[i+2] = `FILL_12_${v}_3_${isOrch}`;
-    newSeq[i+3] = `FILL_12_${v}_4_${isOrch}`;
-    i += 3; // 続く拍はスキップ
-}
-}
-
-// 3連符が2個続いた場合に6連符（パラディドル等の2拍フィル）に置き換え
-for (let i = 0; i <= 32 - 2; i++) {
-if (newSeq[i] && newSeq[i].startsWith("FILL_3_") && newSeq[i+1] && newSeq[i+1].startsWith("FILL_3_")) {
-    const variants6 = [
-        "RLRLRL", "RLRLLR", "RLLRLL", "RLLRRL", "RLRRLL", "RLRRLK", // 既存
-        "RRLRLL", "RRLLRL", "RLRRKK", "RLRLLK" // 追加: パラディドルディドルの展開形とキック
-    ];
-    const v = variants6[Math.floor(Math.random() * variants6.length)];
-    const isOrch = Math.random() < 0.5 ? "O" : "S";
-    newSeq[i]   = `FILL_6_${v}_1_${isOrch}`;
-    newSeq[i+1] = `FILL_6_${v}_2_${isOrch}`;
-    i++; // 次の拍はスキップ
-}
-}
-
-// フィルインの最後の手順に合わせてアクセントの手順を調整（左手の必然性）
-for (let i = 0; i < 32; i++) {
-if (newSeq[i] && newSeq[i].startsWith("HIT_")) {
-    let isLong = newSeq[i].includes("_LONG_");
-    
-    // 直前の拍（フィルイン）を確認
-    let prevFill = i > 0 ? newSeq[i-1] : null;
-    let needsLeftHand = false;
-    
-    if (prevFill) {
-        // 単発の3連符、または6連符/12連符の最後が右(R)で終わっている場合は、次のアクセントは左(L)にする
-        if (prevFill === "FILL_3_S" || prevFill === "FILL_3_T") {
-            needsLeftHand = true; 
-        } else if (prevFill.startsWith("FILL_6_") || prevFill.startsWith("FILL_12_")) {
-            const parts = prevFill.split("_");
-            const variant = parts[2];
-            if (variant.slice(-1) === "R") {
-                needsLeftHand = true;
-            }
-        }
-    }
-    
-    // 必然性がある場合かつショートアクセントの場合のみ、左手(L)に上書きする
-    if (needsLeftHand && !isLong) {
-        newSeq[i] = newSeq[i].replace(/_[RL]$/, "_L");
-    }
-}
-}
-
-setSequence(newSeq);
-}, [baseSequence, mode]);
+// Number of Hits → 間引き、フィルモード → 処理の追加。どちらも同じ曲の上で切り替わる
+const baseSequence = useMemo(() => (master ? deriveBeats(master, numHitsMode) : []), [master, numHitsMode]);
+const sequence = useMemo(() => (baseSequence.length ? applyFills(baseSequence, mode, master.seed) : []), [baseSequence, mode, master]);
 
 useEffect(() => {
-if (isLoaded) {
-generateBaseSequence();
-}
+if (isLoaded) generateBaseSequence();
 }, [isLoaded, generateBaseSequence]);
 
 useEffect(() => {
-if (window.Tone && isPlaying) {
-Tone.Transport.bpm.value = bpm;
-}
+if (window.Tone && isPlaying) Tone.Transport.bpm.value = bpm;
 }, [bpm, isPlaying]);
 
 useEffect(() => {
-if (window.Tone) {
-Tone.Transport.loop = loop;
-}
+if (window.Tone) Tone.Transport.loop = loop;
 }, [loop]);
 
+// ===================================================================
 // 描画エンジン
+// ===================================================================
 const drawScore = useCallback(() => {
 if (!containerRef.current || !window.Vex || sequence.length === 0) return;
 
@@ -265,99 +494,260 @@ const numRows = Math.ceil(8 / measuresPerRow);
 const measureWidth = (containerWidth - 20) / measuresPerRow;
 
 const renderer = new VF.Renderer(containerRef.current, VF.Renderer.Backends.SVG);
-renderer.resize(containerWidth, 40 + numRows * 120);
+const ROW_H = 165; // 上の段のキック（下向き）や手順表示と、下の段のアクセントが重ならない間隔
+renderer.resize(containerWidth, 40 + numRows * ROW_H);
 const context = renderer.getContext();
 
-let measures = [];
-for(let m = 0; m < 8; m++){
-measures.push(sequence.slice(m * 4, m * 4 + 4));
-}
+const measures = [];
+for (let m = 0; m < 8; m++) measures.push(sequence.slice(m * 4, m * 4 + 4));
 
 const colorGray = "#a8a29e";
+const HIT_KEY = "c/6"; // キメの印（2本目の加線）。クラッシュ(×, 1本目の加線)と3度離して符頭がぶつからないように
+const showInst = mode !== "Hits";
 
-const addSticking = (note, text) => {
-    if (showSticking && text) {
-        note.addModifier(new VF.Annotation(text)
-            .setVerticalJustification(VF.Annotation.VerticalJustify.BOTTOM)
-            .setFont("Arial", 12, "bold"), 0);
-    }
-    return note;
+
+// タイは全小節のフォーマット後にまとめて描く（段をまたぐ場合もあるため）
+const ties = [];
+let lastHit = null; // { note, row }
+
+const rest8 = () => new VF.StaveNote({ keys: ["b/4"], duration: "8r" });
+const addDot = (n) => {
+if (VF.Dot && VF.Dot.buildAndAttach) VF.Dot.buildAndAttach([n], { all: true });
+else if (n.addDotToAll) n.addDotToAll();
+return n;
 };
+// Basic/Advanced はドラマー視点の譜面: ロング中はタイでなくスラッシュ（＝タイムを続ける）＋伸ばしの線
 
-for (let i = 0; i < 8; i++) {
-const row = Math.floor(i / measuresPerRow);
-const col = i % measuresPerRow;
-const x = 10 + col * measureWidth;
-const y = 40 + row * 120;
-
-const stave = new VF.Stave(x, y, measureWidth);
-// 4/4 拍子を削除し、パーカッション記号のみを描画
-if (col === 0) stave.addClef("percussion");
-stave.setContext(context).draw();
-
-let notes = [];
-let beams = [];
-let tuplets = [];
-
-measures[i].forEach((pattern, beatIndex) => {
-let beatNotes = [];
-
-if (pattern === "TIME") {
+const slashNote = () => {
 const note = new VF.StaveNote({ keys: ["b/4"], duration: "4s", stem_direction: 1 });
 note.setStyle({ fillStyle: colorGray, strokeStyle: colorGray });
-beatNotes.push(note);
+// ビッグバンドのパート譜らしく、スラッシュの棒は描かない
+try { note.setStemStyle({ strokeStyle: "rgba(0,0,0,0)", fillStyle: "rgba(0,0,0,0)" }); } catch (e) {}
+return note;
+};
+
+// アンサンブルのキメ（Hits）はどのモードでも赤で表示
+const HIT_COLOR = "#dc2626";
+const markHit = (n) => {
+n.setStyle({ fillStyle: HIT_COLOR, strokeStyle: HIT_COLOR });
+try { n.setStemStyle({ fillStyle: HIT_COLOR, strokeStyle: HIT_COLOR }); } catch (e) {}
+try { if (n.setFlagStyle) n.setFlagStyle({ fillStyle: HIT_COLOR, strokeStyle: HIT_COLOR }); } catch (e) {}
+n.__hit = true;
+return n;
+};
+// 指定色で描く（VexFlowの要素が個別スタイルを持たない場合もコンテキスト側で色を付ける）
+const drawColored = (el, color) => {
+context.save();
+context.setFillStyle(color);
+context.setStrokeStyle(color);
+try { if (el.setStyle) el.setStyle({ fillStyle: color, strokeStyle: color }); } catch (e) {}
+el.setContext(context).draw();
+context.restore();
+};
+
+// ジャズのアーティキュレーション慣習: > = ロング(フルバリュー), ^ = ショート(短く鋭く)
+const rollSpans = []; // ロールする音符のまとまり [{ note, row }, ...]
+let curRoll = null;
+const attackNote = (slot, dur, row) => {
+// Basic/Advanced: 赤いキメの印と同じ棒に、叩く楽器を黒で重ねる（キック / スネア / クラッシュ）
+const instKeys = [];
+if (showInst && slot.inst) {
+if (slot.inst.includes("K")) instKeys.push("f/4");
+if (slot.inst.includes("S")) instKeys.push("c/5");
+if (slot.inst.includes("C")) instKeys.push("a/5/x2");
 }
-else if (pattern.startsWith("HIT_DOWN")) {
-const note = new VF.StaveNote({ keys: ["g/5"], duration: "4", stem_direction: 1 });
-const isLong = pattern.includes("LONG");
-const hand = pattern.split("_").pop();
-note.addModifier(new VF.Articulation(isLong ? "a^" : "a>").setPosition(3));
-beatNotes.push(addSticking(note, hand));
+const keys = [...instKeys, HIT_KEY];
+const figIdx = keys.length - 1;
+const n = new VF.StaveNote({ keys, duration: dur, stem_direction: 1 });
+if (instKeys.length === 0) markHit(n);
+else { try { n.setKeyStyle(figIdx, { fillStyle: HIT_COLOR, strokeStyle: HIT_COLOR }); } catch (e) {} }
+n.__fig = figIdx;
+n.addModifier(new VF.Articulation(slot.len === "L" ? "a>" : "a^").setPosition(3), figIdx);
+lastHit = { note: n, row, attack: true };
+// ロールするロング: 頭は赤いキメのまま、伸ばしの部分をドラムのロールとして黒で書く
+if (slot.roll) {
+curRoll = { type: slot.roll, notes: [] };
+rollSpans.push(curRoll.notes);
+} else curRoll = null;
+return n;
+};
+const tiedNote = (dur, row) => {
+const n = markHit(new VF.StaveNote({ keys: [HIT_KEY], duration: dur, stem_direction: 1 }));
+if (lastHit) ties.push({ a: lastHit.note, ra: lastHit.row, b: n, rb: row });
+lastHit = { note: n, row };
+return n;
+};
+// ロールの音符: スネアロール＝スネアの位置、シンバルロール＝シンバルの位置(×)。棒にトレモロ3本
+const rollTies = [];
+const rollNote = (dur, row) => {
+const n = new VF.StaveNote({ keys: [curRoll.type === "S" ? "c/5" : "a/5/x2"], duration: dur, stem_direction: 1 });
+try { n.addModifier(new VF.Tremolo(3), 0); } catch (e) {}
+const prev = curRoll.notes[curRoll.notes.length - 1];
+if (prev) rollTies.push({ a: prev.note, ra: prev.row, b: n, rb: row });
+curRoll.notes.push({ note: n, row });
+return n;
+};
+const isFullHold = (beat) => beat && beat.kind === "hit" && !beat.trip && beat.slots[0] && beat.slots[0].t === "H" && beat.slots[1] && beat.slots[1].t === "H";
+
+let row = 0;
+
+for (let i = 0; i < 8; i++) {
+row = Math.floor(i / measuresPerRow);
+const col = i % measuresPerRow;
+const x = 10 + col * measureWidth;
+const y = 40 + row * ROW_H;
+
+const stave = new VF.Stave(x, y, measureWidth);
+if (col === 0) stave.addClef("percussion");
+// リハーサル的な小節番号
+stave.setMeasure(i + 1);
+stave.setContext(context).draw();
+
+const notes = [];
+const beams = [];
+const tuplets = [];
+const beats = measures[i];
+
+let b = 0;
+while (b < 4) {
+const beat = beats[b];
+
+// ---------------- アンサンブルのヒット拍（全モード共通: パート譜どおり） ----------------
+if (beat.kind === "hit") {
+const [s0, s1] = beat.slots;
+
+// 3連で書く拍（Advanced: 6ストローク / 切りの前のゴースト / ウラの切り）
+if (beat.trip) {
+const tr = beat.trip;
+const ghostNote = (h) => {
+const n = new VF.StaveNote({ keys: ["c/5"], duration: "8", stem_direction: 1 });
+return n;
+};
+const cutNote = (d) => {
+const n = new VF.StaveNote({ keys: [d.i === "K" ? "f/4" : "c/5"], duration: "8", stem_direction: 1 });
+n.addModifier(new VF.Articulation("a.").setPosition(4), 0); // cut は強さより短さ: スタッカート（符頭側＝下）
+return n;
+};
+const tn = [];
+// 3連の1つ目（表）
+if (s0 && s0.t === "A") tn.push(attackNote(s0, "8", row));
+else if (s0 && s0.t === "H") tn.push(tiedNote("8", row));
+else if (s0 && s0.t === "K") tn.push(new VF.StaveNote({ keys: ["f/4"], duration: "8", stem_direction: 1 }));
+else if (tr[0] && tr[0].t === "G") tn.push(ghostNote(tr[0].h));
+else tn.push(rest8());
+// 3連の2つ目
+tn.push(tr[1] && tr[1].t === "G" ? ghostNote(tr[1].h) : rest8());
+// 3連の3つ目（スイングのウラ）
+if (s1 && s1.t === "A") tn.push(attackNote(s1, "8", row));
+else if (tr[2] && tr[2].t === "G") tn.push(ghostNote(tr[2].h));
+else if (tr[2] && tr[2].t === "CUT") tn.push(cutNote(tr[2]));
+else tn.push(rest8());
+
+notes.push(...tn);
+const live = tn.map(n => !n.isRest());
+if (live[0] && live[1] && live[2]) beams.push(new VF.Beam(tn));
+else if (live[1] && live[2]) beams.push(new VF.Beam([tn[1], tn[2]]));
+else if (live[0] && live[1]) beams.push(new VF.Beam([tn[0], tn[1]]));
+tuplets.push(new VF.Tuplet(tn, { num_notes: 3, notes_occupied: 2 }));
+b++;
+continue;
 }
-else if (pattern.startsWith("HIT_UP")) {
-const rest = new VF.StaveNote({ keys: ["b/4"], duration: "8r" });
-const note = new VF.StaveNote({ keys: ["g/5"], duration: "8", stem_direction: 1 });
-const isLong = pattern.includes("LONG");
-const hand = pattern.split("_").pop();
-note.addModifier(new VF.Articulation(isLong ? "a^" : "a>").setPosition(3));
-beatNotes.push(rest, addSticking(note, hand));
+
+const sustains = s0 && (s0.t === "H" || (s0.t === "A" && s0.len === "L")) && s1 && s1.t === "H";
+const rolling = !!(curRoll && s0 && s0.t === "H");          // ロール中の伸ばし
+const startsRoll = !!(s0 && s0.t === "A" && s0.roll);       // ロールするロングの頭
+const mk = (dur) => (s0.t === "A" ? attackNote(s0, dur, row) : rolling ? rollNote(dur, row) : tiedNote(dur, row));
+const noMerge = rolling || startsRoll; // ロールのときは頭を4分にして、その後をロールで書く
+
+// 全音符
+if (!noMerge && sustains && b === 0 && [1, 2, 3].every(k => isFullHold(beats[k]))) {
+notes.push(mk("1"));
+b = 4;
+continue;
+}
+// 2分音符 / 付点4分（1拍目・3拍目から）
+if (!noMerge && sustains && (b === 0 || b === 2)) {
+const nb = beats[b + 1];
+if (isFullHold(nb)) {
+notes.push(mk("2"));
+b += 2;
+continue;
+}
+if (nb.kind === "hit" && !nb.trip && nb.slots[0] && nb.slots[0].t === "H") {
+const dotted = addDot(mk("4d"));
+const s = nb.slots[1];
+notes.push(dotted, s ? attackNote(s, "8", row) : rest8());
+b += 2;
+continue;
+}
+}
+
+if (sustains) {
+// 4分（アタック or タイ）
+notes.push(mk("4"));
+} else if (s0 && s0.t === "A" && !s1) {
+// 表拍のショート
+notes.push(attackNote(s0, "4", row));
+} else {
+let n0;
+if (!s0) n0 = rest8();
+else if (s0.t === "K") n0 = new VF.StaveNote({ keys: ["f/4"], duration: "8", stem_direction: 1 });
+else if (s0.t === "A") n0 = attackNote(s0, "8", row);
+else n0 = rolling ? rollNote("8", row) : tiedNote("8", row);
+const n1 = s1 ? attackNote(s1, "8", row) : rest8();
+notes.push(n0, n1);
+if (!n0.isRest() && !n1.isRest()) beams.push(new VF.Beam([n0, n1]));
+}
+b++;
+continue;
+}
+
+// ---------------- タイム / フィル拍 ----------------
+const pattern = beat.kind === "time" ? "TIME" : beat.pat;
+const beatNotes = [];
+
+if (pattern === "TIME") {
+beatNotes.push(slashNote());
+}
+else if (pattern === "CUT_S" || pattern === "CUT_K") {
+// ロングの切りに短く印（スネア単音 / キック単音）
+const n = new VF.StaveNote({ keys: pattern === "CUT_K" ? ["f/4"] : ["c/5"], duration: "4", stem_direction: 1 });
+n.addModifier(new VF.Articulation("a.").setPosition(4), 0); // スタッカートは符頭側（下）
+beatNotes.push(n);
+}
+else if (pattern === "CUT_CHOKE") {
+// タイムは続けたまま、切りの位置でクラッシュを手で止める
+const n = slashNote();
+n.addModifier(new VF.Annotation("choke").setVerticalJustification(VF.Annotation.VerticalJustify.TOP).setFont("Arial", 10, "italic"), 0);
+beatNotes.push(n);
 }
 else if (pattern.startsWith("SETUP_8R8")) {
 const hand = pattern.split("_")[2] || "L";
 beatNotes.push(
-new VF.StaveNote({ keys: ["b/4"], duration: "8r" }),
-addSticking(new VF.StaveNote({ keys: ["c/5"], duration: "8", stem_direction: 1 }), hand)
+rest8(),
+new VF.StaveNote({ keys: ["c/5"], duration: "8", stem_direction: 1 })
 );
 }
 else if (pattern === "SETUP_KICK_4") {
 beatNotes.push(new VF.StaveNote({ keys: ["f/4"], duration: "4", stem_direction: -1 }));
 }
 else if (pattern === "SETUP_SK_88") {
-let n1 = addSticking(new VF.StaveNote({ keys: ["c/5"], duration: "8", stem_direction: 1 }), "L");
+let n1 = new VF.StaveNote({ keys: ["c/5"], duration: "8", stem_direction: 1 });
 let n2 = new VF.StaveNote({ keys: ["f/4"], duration: "8", stem_direction: 1 });
 beatNotes.push(n1, n2);
 beams.push(new VF.Beam([n1, n2]));
 }
 else if (pattern === "SETUP_TK_88") {
-let n1 = addSticking(new VF.StaveNote({ keys: ["a/4"], duration: "8", stem_direction: 1 }), "R");
+let n1 = new VF.StaveNote({ keys: ["a/4"], duration: "8", stem_direction: 1 });
 let n2 = new VF.StaveNote({ keys: ["f/4"], duration: "8", stem_direction: 1 });
 beatNotes.push(n1, n2);
 beams.push(new VF.Beam([n1, n2]));
 }
-else if (pattern === "SETUP_SSK_3") {
+else if (pattern === "SETUP_SSK_3" || pattern === "SETUP_TTK_3") {
+const isTom = pattern === "SETUP_TTK_3";
 let tNotes = [
-addSticking(new VF.StaveNote({ keys: ["c/5"], duration: "8", stem_direction: 1 }), "R"),
-addSticking(new VF.StaveNote({ keys: ["c/5"], duration: "8", stem_direction: 1 }), "L"),
-new VF.StaveNote({ keys: ["f/4"], duration: "8", stem_direction: 1 })
-];
-beatNotes.push(...tNotes);
-beams.push(new VF.Beam(tNotes));
-tuplets.push(new VF.Tuplet(tNotes, { num_notes: 3, notes_occupied: 2 }));
-}
-else if (pattern === "SETUP_TTK_3") {
-let tNotes = [
-addSticking(new VF.StaveNote({ keys: ["a/4"], duration: "8", stem_direction: 1 }), "R"),
-addSticking(new VF.StaveNote({ keys: ["e/5"], duration: "8", stem_direction: 1 }), "L"),
+new VF.StaveNote({ keys: [isTom ? "a/4" : "c/5"], duration: "8", stem_direction: 1 }),
+new VF.StaveNote({ keys: [isTom ? "e/5" : "c/5"], duration: "8", stem_direction: 1 }),
 new VF.StaveNote({ keys: ["f/4"], duration: "8", stem_direction: 1 })
 ];
 beatNotes.push(...tNotes);
@@ -365,113 +755,121 @@ beams.push(new VF.Beam(tNotes));
 tuplets.push(new VF.Tuplet(tNotes, { num_notes: 3, notes_occupied: 2 }));
 }
 else if (pattern === "FILL_88_S") {
-let n1 = addSticking(new VF.StaveNote({ keys: ["c/5"], duration: "8", stem_direction: 1 }), "R");
-let n2 = addSticking(new VF.StaveNote({ keys: ["c/5"], duration: "8", stem_direction: 1 }), "L");
+let n1 = new VF.StaveNote({ keys: ["c/5"], duration: "8", stem_direction: 1 });
+let n2 = new VF.StaveNote({ keys: ["c/5"], duration: "8", stem_direction: 1 });
 beatNotes.push(n1, n2);
 beams.push(new VF.Beam([n1, n2]));
 }
 else if (pattern === "FILL_88_T") {
-let n1 = addSticking(new VF.StaveNote({ keys: ["a/4"], duration: "8", stem_direction: 1 }), "R");
-let n2 = addSticking(new VF.StaveNote({ keys: ["e/5"], duration: "8", stem_direction: 1 }), "L");
+let n1 = new VF.StaveNote({ keys: ["a/4"], duration: "8", stem_direction: 1 });
+let n2 = new VF.StaveNote({ keys: ["e/5"], duration: "8", stem_direction: 1 });
 beatNotes.push(n1, n2);
 beams.push(new VF.Beam([n1, n2]));
 }
 else if (pattern === "FILL_88_K") {
 let n1 = new VF.StaveNote({ keys: ["f/4"], duration: "8", stem_direction: 1 });
-let n2 = addSticking(new VF.StaveNote({ keys: ["c/5"], duration: "8", stem_direction: 1 }), "L");
+let n2 = new VF.StaveNote({ keys: ["c/5"], duration: "8", stem_direction: 1 });
 beatNotes.push(n1, n2);
 beams.push(new VF.Beam([n1, n2]));
 }
-else if (pattern === "FILL_3_S") {
-let tNotes = [
-addSticking(new VF.StaveNote({ keys: ["c/5"], duration: "8", stem_direction: 1 }), "R"),
-addSticking(new VF.StaveNote({ keys: ["c/5"], duration: "8", stem_direction: 1 }), "L"),
-addSticking(new VF.StaveNote({ keys: ["c/5"], duration: "8", stem_direction: 1 }), "R")
-];
-beatNotes.push(...tNotes);
-beams.push(new VF.Beam(tNotes));
-tuplets.push(new VF.Tuplet(tNotes, { num_notes: 3, notes_occupied: 2 }));
-}
-else if (pattern === "FILL_3_T") {
-let tNotes = [
-addSticking(new VF.StaveNote({ keys: ["e/5"], duration: "8", stem_direction: 1 }), "R"),
-addSticking(new VF.StaveNote({ keys: ["c/5"], duration: "8", stem_direction: 1 }), "L"),
-addSticking(new VF.StaveNote({ keys: ["a/4"], duration: "8", stem_direction: 1 }), "R")
-];
+else if (pattern === "FILL_3_S" || pattern === "FILL_3_T") {
+const keys = pattern === "FILL_3_S" ? ["c/5", "c/5", "c/5"] : ["e/5", "c/5", "a/4"];
+let tNotes = keys.map((k, idx) => new VF.StaveNote({ keys: [k], duration: "8", stem_direction: 1 }));
 beatNotes.push(...tNotes);
 beams.push(new VF.Beam(tNotes));
 tuplets.push(new VF.Tuplet(tNotes, { num_notes: 3, notes_occupied: 2 }));
 }
 else if (pattern.startsWith("FILL_6_") || pattern.startsWith("FILL_12_")) {
-const parts = pattern.split("_");
-const variant = parts[2];
-const partNum = parseInt(parts[3], 10);
-const type = parts[4];
-
-let notesArr = [];
-if (type === "S") {
-    // S指定時はすべてスネアだが、手順文字列にKが含まれる場合はキックとする
-    notesArr = variant.split("").map(char => char === "K" ? "K" : "S");
-} else {
-    // オーケストレーション(タム回し)の割り当て定義
-    const orchMap = {
-        "RLRLRL": ["T1", "S", "T2", "S", "T1", "S"],
-        "RLRLLR": ["S", "T1", "T2", "S", "S", "T1"],
-        "RLLRLL": ["T1", "S", "S", "T2", "S", "S"],
-        "RLLRRL": ["T1", "S", "S", "S", "S", "T1"],
-        "RLRRLL": ["S", "T1", "S", "S", "S", "S"],
-        "RLRRLK": ["T1", "S", "S", "S", "S", "K"],
-        // 追加: パラディドルディドルの展開
-        "RRLRLL": ["T1", "T1", "S", "T2", "S", "S"],
-        "RRLLRL": ["T1", "T1", "S", "S", "T2", "S"],
-        "RLRRKK": ["T1", "S", "T2", "T2", "K", "K"],
-        "RLRLLK": ["T1", "S", "T2", "S", "S", "K"],
-        // 追加: ダブルストローク (4拍/12音)
-        "RRLLRRLLRRLL": ["T1", "T1", "S", "S", "T2", "T2", "S", "S", "T1", "T1", "S", "S"],
-        "KKLLKKLLKKLL": ["K", "K", "S", "S", "K", "K", "S", "S", "K", "K", "S", "S"],
-        "RRKKRRKKRRKK": ["T1", "T1", "K", "K", "T2", "T2", "K", "K", "T1", "T1", "K", "K"]
-    };
-    notesArr = orchMap[variant] || variant.split("").map(char => char === "K" ? "K" : "S");
-}
-
-// 該当する拍（3音分）を抽出
-const startIndex = (partNum - 1) * 3;
-const currentNotes = notesArr.slice(startIndex, startIndex + 3);
-const currentSticking = variant.split("").slice(startIndex, startIndex + 3);
-
+const { inst, sticking } = tupletBeat(pattern);
 const keyMap = { "S": "c/5", "T1": "e/5", "T2": "a/4", "K": "f/4" };
-
-let tNotes = currentNotes.map((n, idx) => {
-    let sn = new VF.StaveNote({ keys: [keyMap[n]], duration: "8", stem_direction: 1 });
-    return addSticking(sn, currentSticking[idx]);
-});
-
+let tNotes = inst.map((n, idx) => new VF.StaveNote({ keys: [keyMap[n]], duration: "8", stem_direction: 1 }));
 beatNotes.push(...tNotes);
 beams.push(new VF.Beam(tNotes));
 tuplets.push(new VF.Tuplet(tNotes, { num_notes: 3, notes_occupied: 2 }));
 }
-else if (pattern === "REST_4") {
-beatNotes.push(new VF.StaveNote({ keys: ["b/4"], duration: "4r" }));
-}
 
 notes.push(...beatNotes);
-});
-
-if (notes.length === 0) {
-notes.push(new VF.StaveNote({ keys: ["b/4"], duration: "1r" }));
+b++;
 }
 
 const voice = new VF.Voice({ num_beats: 4, beat_value: 4 });
 voice.addTickables(notes);
-
 new VF.Formatter().joinVoices([voice]).formatToStave([voice], stave);
+
+// 拍の位置を内容に関係なく時間に比例して固定する
+// （フィルの量でヒットの位置が動くと、モードを切り替えて見比べにくいため）
+try {
+const usable = stave.getNoteEndX() - stave.getNoteStartX() - 34;
+const total = notes.reduce((s, n) => s + n.getTicks().value(), 0);
+let acc = 0;
+notes.forEach(n => {
+const tc = n.getTickContext();
+if (tc) tc.setX(usable * acc / total);
+acc += n.getTicks().value();
+});
+} catch (e) { console.warn("fixed spacing failed", e); }
 voice.draw(context, stave);
 
-beams.forEach(b => b.setContext(context).draw());
+beams.forEach(bm => {
+const bn = bm.getNotes ? bm.getNotes() : (bm.notes || []);
+if (bn.length && bn.every(n => n.__hit)) drawColored(bm, HIT_COLOR);
+else bm.setContext(context).draw();
+});
 tuplets.forEach(t => t.setContext(context).draw());
 }
 
-}, [sequence, showSticking]);
+
+
+// タイ（同じ段ならそのまま、段をまたぐ場合は行末/行頭で分割）
+ties.forEach(({ a, ra, b, rb }) => {
+try {
+if (ra === rb) {
+drawColored(new VF.StaveTie({ first_note: a, last_note: b, first_indices: [a.__fig || 0], last_indices: [b.__fig || 0] }), HIT_COLOR);
+} else {
+drawColored(new VF.StaveTie({ first_note: a, last_note: null, first_indices: [a.__fig || 0], last_indices: [a.__fig || 0] }), HIT_COLOR);
+drawColored(new VF.StaveTie({ first_note: null, last_note: b, first_indices: [b.__fig || 0], last_indices: [b.__fig || 0] }), HIT_COLOR);
+}
+} catch (e) { console.warn("tie draw failed", e); }
+});
+
+// ロールの音符どうしのタイ（黒）
+rollTies.forEach(({ a, ra, b, rb }) => {
+try {
+if (ra === rb) {
+new VF.StaveTie({ first_note: a, last_note: b, first_indices: [0], last_indices: [0] }).setContext(context).draw();
+} else {
+new VF.StaveTie({ first_note: a, last_note: null, first_indices: [0], last_indices: [0] }).setContext(context).draw();
+new VF.StaveTie({ first_note: null, last_note: b, first_indices: [0], last_indices: [0] }).setContext(context).draw();
+}
+} catch (e) { console.warn("roll tie draw failed", e); }
+});
+
+// クレッシェンド（段ごとに描く。段をまたぐときは続きの段で開ききる）
+rollSpans.forEach(span => {
+if (!span.length) return;
+try {
+const rows = [...new Set(span.map(o => o.row))];
+rows.forEach((r, ri) => {
+const seg = span.filter(o => o.row === r);
+const first = seg[0].note, last = seg[seg.length - 1].note;
+const x1 = first.getAbsoluteX() - 2;
+const x2 = last.getAbsoluteX() + (last === first ? 40 : 22);
+const y = first.getStave().getYForLine(4) + 26;
+const h0 = rows.length > 1 ? (ri / rows.length) * 6 : 0;
+const h1 = rows.length > 1 ? ((ri + 1) / rows.length) * 6 : 6;
+context.save();
+context.setStrokeStyle("#1c1917");
+context.setLineWidth(1.2);
+context.beginPath();
+context.moveTo(x2, y - h1); context.lineTo(x1, y - h0);
+context.moveTo(x1, y + h0); context.lineTo(x2, y + h1);
+context.stroke();
+context.restore();
+});
+} catch (e) { console.warn("hairpin draw failed", e); }
+});
+
+}, [sequence, mode]);
 
 useEffect(() => {
 let timerId = setTimeout(() => drawScore(), 100);
@@ -489,13 +887,15 @@ if (observer) observer.disconnect();
 };
 }, [drawScore]);
 
-// 音源初期化
+// ===================================================================
+// 音源
+// ===================================================================
 const initSynths = () => {
-// 全体の音割れ（クリッピング）を防ぐためのリミッターを追加
+// 全体の音割れ（クリッピング）を防ぐためのリミッター
 const limiter = new Tone.Limiter(-2).toDestination();
 
 const rhodes = new Tone.PolySynth(Tone.Synth, {
-oscillator: { type: "triangle" }, // sineよりも少し輪郭のある音色
+oscillator: { type: "triangle" },
 envelope: { attack: 0.02, decay: 0.5, sustain: 0.6, release: 2 },
 volume: -12
 }).connect(limiter);
@@ -508,192 +908,217 @@ const tomHi = new Tone.MembraneSynth({ pitchDecay: 0.05, octaves: 4, oscillator:
 const tomLo = new Tone.MembraneSynth({ pitchDecay: 0.05, octaves: 4, oscillator: { type: "sine" }, envelope: { attack: 0.001, decay: 0.5, sustain: 0.01, release: 1.4 }, volume: -4 }).connect(limiter);
 
 const hihat = new Tone.MetalSynth({ frequency: 200, envelope: { attack: 0.001, decay: 0.1, release: 0.01 }, harmonicity: 5.1, modulationIndex: 32, resonance: 4000, octaves: 1.5, volume: -16 }).connect(limiter);
-const ride = new Tone.MetalSynth({ frequency: 300, envelope: { attack: 0.001, decay: 0.5, release: 0.1 }, harmonicity: 5.1, modulationIndex: 32, resonance: 4000, octaves: 1.5, volume: -16 }).connect(limiter);
 const crash = new Tone.MetalSynth({ frequency: 200, envelope: { attack: 0.001, decay: 1.5, release: 0.1 }, harmonicity: 5.1, modulationIndex: 32, resonance: 4000, octaves: 1.5, volume: -10 }).connect(limiter);
 
 const click = new Tone.MembraneSynth({ pitchDecay: 0.01, octaves: 1, oscillator: { type: "square" }, envelope: { attack: 0.001, decay: 0.1, sustain: 0 }, volume: -10 }).connect(limiter);
 
-synthsRef.current = { rhodes, kick, snare, snareTone, tomHi, tomLo, hihat, ride, crash, click };
+synthsRef.current = { rhodes, kick, snare, snareTone, tomHi, tomLo, hihat, crash, click };
 };
 
 const togglePlay = async () => {
 if (isPlaying) {
-Tone.Transport.stop();
-Tone.Transport.cancel();
-setIsPlaying(false);
-setCurrentBeatDisplay("1-1");
+stopPlayback();
 return;
 }
 
 await Tone.start();
 if (!synthsRef.current) initSynths();
 
+Tone.Transport.stop();
 Tone.Transport.cancel();
 Tone.Transport.bpm.value = bpm;
-Tone.Transport.loop = loop;
-Tone.Transport.loopStart = 0;
 
-const { rhodes, kick, snare, snareTone, tomHi, tomLo, hihat, ride, crash, click } = synthsRef.current;
+const { rhodes, kick, snare, snareTone, tomHi, tomLo, hihat, crash, click } = synthsRef.current;
 
-let timeAcc = 0;
 const beatSec = 60 / bpm;
-const swingDelay = beatSec * (2/3);
+const swingDelay = beatSec * (2 / 3);
 const tripletDelay = beatSec / 3;
+const countInSec = countIn ? 4 * beatSec : 0;
 
-// コード進行（E♭maj7 - Cm7 - Fm7 - B♭7）とボイシングの定義
+// Tone.js v14 の MetalSynth は (note, duration, time, velocity) の順
+const playSnare = (time, vel = 1) => { snare.triggerAttackRelease("16n", time, vel); snareTone.triggerAttackRelease("G3", "16n", time, vel); };
+const playKick = (time, dur = "16n", vel = 1) => kick.triggerAttackRelease("C1", dur, time, vel);
+// cut はキメより一段弱く、ゴーストよりははっきり（短く歯切れよく）
+const CUT_VEL = 0.55;
+
+// コード進行（E♭maj7 - Cm7 - Fm7 - B♭7）とボイシング
 const CHORD_PROGRESSION = [
-{ root: "Eb3", notes: ["G3", "Bb3", "D4", "F4"] }, // I: E♭maj7 (EbM9)
-{ root: "C3",  notes: ["Eb3", "G3", "Bb3", "D4"] }, // VI7: Cm7 (Cm9)
-{ root: "F2",  notes: ["Ab3", "C4", "Eb4", "G4"] }, // IIm7: Fm7 (Fm9)
-{ root: "Bb2", notes: ["Ab3", "C4", "D4", "F4"] }  // V7: B♭7 (Bb9)
+{ root: "Eb3", notes: ["G3", "Bb3", "D4", "F4"] },
+{ root: "C3",  notes: ["Eb3", "G3", "Bb3", "D4"] },
+{ root: "F2",  notes: ["Ab3", "C4", "Eb4", "G4"] },
+{ root: "Bb2", notes: ["Ab3", "C4", "D4", "F4"] }
 ];
 
-const playHit = (time, isLong, chord) => {
-// ルート音 + 和音をそれぞれ1オクターブ上げる
-const notesToPlay = [chord.root, ...chord.notes].map(n => n.replace(/\d/, d => parseInt(d) + 1)); 
-if (isLong) {
-crash.triggerAttackRelease("8n", time);
-kick.triggerAttackRelease("C1", "8n", time);
-rhodes.triggerAttackRelease(notesToPlay, "8n", time, 1.0); // Hitは強め(ベロシティ1.0)
+const playHit = (time, slot, chord) => {
+const notesToPlay = [chord.root, ...chord.notes].map(n => n.replace(/\d/, d => parseInt(d) + 1));
+// 譜面で指示した楽器を鳴らす（Hits は指示なしなので定番: ロング=クラッシュ+キック / ショート=スネア）
+const inst = slot.inst || (slot.len === "L" ? "CK" : "S");
+if (inst.includes("C")) crash.triggerAttack(200, time, 1.0); // 自然に減衰。チョークの位置で triggerRelease
+if (inst.includes("K")) playKick(time, "8n");
+if (inst.includes("S")) { snare.triggerAttackRelease("16n", time, 1.2); snareTone.triggerAttackRelease("G3", "16n", time, 1.2); }
+if (slot.len === "L") {
+// 記譜された長さだけバンドが伸ばす（BPM変更にも追従）
+const sec = Math.max(0.15, slot.dur * (30 / Tone.Transport.bpm.value) * 0.92);
+rhodes.triggerAttackRelease(notesToPlay, sec, time, 1.0);
 } else {
-snare.triggerAttackRelease("16n", time, 1.2);
-snareTone.triggerAttackRelease("G3", "16n", time, 1.2);
-hihat.triggerAttackRelease("16n", time, 1.0);
 rhodes.triggerAttackRelease(notesToPlay, "16n", time, 1.0);
 }
 };
 
-sequence.forEach((pattern, index) => {
+// ---- カウントイン（1小節） ----
+if (countIn) {
+for (let k = 0; k < 4; k++) {
+Tone.Transport.schedule((time) => {
+click.triggerAttackRelease(k === 0 ? "G4" : "C4", "32n", time, 0.7);
+Tone.Draw.schedule(() => setCurrentBeatDisplay(`Cnt ${k + 1}`), time);
+}, k * beatSec);
+}
+}
+
+let timeAcc = countInSec;
+
+sequence.forEach((beat, index) => {
 const beatTime = timeAcc;
 const beatInMeasure = index % 4;
-const currentMeasureIndex = Math.floor(index / 4);
-const currentMeasure = currentMeasureIndex + 1;
-const currentChord = CHORD_PROGRESSION[currentMeasureIndex % 4];
+const measureIndex = Math.floor(index / 4);
+const currentChord = CHORD_PROGRESSION[measureIndex % 4];
+const nextChord = CHORD_PROGRESSION[(measureIndex + 1) % 4];
 
-// 小節の頭(1拍目)でRhodesの全音符バッキングを鳴らす
 if (beatInMeasure === 0) {
 Tone.Transport.schedule((time) => {
 if (backingRef.current) {
-const compNotes = [currentChord.root, ...currentChord.notes];
-rhodes.triggerAttackRelease(compNotes, "1m", time, 0.6); // バッキングは少し弱め(ベロシティ0.6)
+rhodes.triggerAttackRelease([currentChord.root, ...currentChord.notes], "1m", time, 0.6);
 }
 }, beatTime);
 }
 
 Tone.Transport.schedule((time) => {
-Tone.Draw.schedule(() => {
-setCurrentBeatDisplay(`${currentMeasure}-${beatInMeasure + 1}`);
-}, time);
-}, beatTime);
-
-Tone.Transport.schedule((time) => {
-if (metronomeRef.current) {
+Tone.Draw.schedule(() => setCurrentBeatDisplay(`${measureIndex + 1}-${beatInMeasure + 1}`), time);
+if (metronomeRef.current && (!backbeatRef.current || beatInMeasure % 2 === 1)) {
 click.triggerAttackRelease("C4", "32n", time, 0.5);
 }
 }, beatTime);
 
-if (pattern === "TIME") {
-// 何もしない
+// ---- ヒット拍 ----
+if (beat.kind === "hit") {
+beat.slots.forEach((s, k) => {
+if (!s) return;
+const t = beatTime + (k === 1 ? swingDelay : 0);
+if (s.t === "A") {
+// 4拍目ウラは次の小節のコードを先取り（アンティシペーション）
+const chord = (beatInMeasure === 3 && k === 1) ? nextChord : currentChord;
+Tone.Transport.schedule((time) => playHit(time, s, chord), t);
+if (s.roll) {
+// 切りの直前までロール（1拍6打）、音量を上げていく
+const g = index * 2 + k;
+const rel = g + s.dur;
+const relTime = countInSec + Math.floor(rel / 2) * beatSec + (rel % 2 ? swingDelay : 0);
+const rollStart = countInSec + (Math.floor(g / 2) + 1) * beatSec; // 譜面どおり、頭の次の拍からロール
+const step = beatSec / 6;
+const n = Math.max(0, Math.floor((relTime - rollStart) / step));
+for (let q = 0; q < n; q++) {
+const vel = 0.15 + 0.85 * ((q + 1) / n);
+Tone.Transport.schedule((time) => {
+if (s.roll === "S") playSnare(time, vel * 0.8);
+else hihat.triggerAttackRelease(200, "32n", time, vel);
+}, rollStart + q * step);
 }
-else if (pattern.startsWith("HIT_DOWN")) {
-Tone.Transport.schedule((time) => playHit(time, pattern.includes("LONG"), currentChord), beatTime);
 }
-else if (pattern.startsWith("HIT_UP")) {
-let upTime = beatTime + swingDelay;
-Tone.Transport.schedule((time) => playHit(time, pattern.includes("LONG"), currentChord), upTime);
+} else if (s.t === "K") {
+Tone.Transport.schedule((time) => playKick(time), t);
+}
+});
+// 3連の位置のゴースト / ウラの切り
+if (beat.trip) {
+beat.trip.forEach((d, i) => {
+if (!d) return;
+const tt = beatTime + i * tripletDelay;
+if (d.t === "G") Tone.Transport.schedule((time) => playSnare(time, 0.22), tt);
+else if (d.t === "CUT") Tone.Transport.schedule((time) => (d.i === "K" ? playKick(time, "32n", CUT_VEL) : playSnare(time, CUT_VEL)), tt);
+});
+}
+timeAcc += beatSec;
+return;
+}
+
+if (beat.kind === "time") {
+timeAcc += beatSec;
+return;
+}
+
+// ---- フィル拍 ----
+const pattern = beat.pat;
+const at = (dt, fn) => Tone.Transport.schedule(fn, beatTime + dt);
+
+if (pattern === "CUT_K") {
+at(0, (time) => playKick(time, "32n", CUT_VEL));
+}
+else if (pattern === "CUT_S") {
+at(0, (time) => playSnare(time, CUT_VEL));
+}
+else if (pattern === "CUT_CHOKE") {
+at(0, (time) => crash.triggerRelease(time));
 }
 else if (pattern.startsWith("SETUP_8R8")) {
-Tone.Transport.schedule((time) => {
-snare.triggerAttackRelease("16n", time, 0.7); snareTone.triggerAttackRelease("G3", "16n", time, 0.7);
-}, beatTime + swingDelay);
+at(swingDelay, (time) => playSnare(time, 0.7));
 }
 else if (pattern === "SETUP_KICK_4") {
-Tone.Transport.schedule((time) => { kick.triggerAttackRelease("C1", "16n", time); }, beatTime);
+at(0, (time) => playKick(time));
 }
 else if (pattern === "SETUP_SK_88") {
-Tone.Transport.schedule((time) => { snare.triggerAttackRelease("16n", time); snareTone.triggerAttackRelease("G3", "16n", time); }, beatTime);
-Tone.Transport.schedule((time) => { kick.triggerAttackRelease("C1", "16n", time); }, beatTime + swingDelay);
+at(0, (time) => playSnare(time));
+at(swingDelay, (time) => playKick(time));
 }
 else if (pattern === "SETUP_TK_88") {
-Tone.Transport.schedule((time) => { tomLo.triggerAttackRelease("G2", "16n", time); }, beatTime);
-Tone.Transport.schedule((time) => { kick.triggerAttackRelease("C1", "16n", time); }, beatTime + swingDelay);
+at(0, (time) => tomLo.triggerAttackRelease("G2", "16n", time));
+at(swingDelay, (time) => playKick(time));
 }
 else if (pattern === "SETUP_SSK_3") {
-Tone.Transport.schedule((time) => { snare.triggerAttackRelease("16n", time); snareTone.triggerAttackRelease("G3", "16n", time); }, beatTime);
-Tone.Transport.schedule((time) => { snare.triggerAttackRelease("16n", time); snareTone.triggerAttackRelease("G3", "16n", time); }, beatTime + tripletDelay);
-Tone.Transport.schedule((time) => { kick.triggerAttackRelease("C1", "16n", time); }, beatTime + 2 * tripletDelay);
+at(0, (time) => playSnare(time));
+at(tripletDelay, (time) => playSnare(time));
+at(2 * tripletDelay, (time) => playKick(time));
 }
 else if (pattern === "SETUP_TTK_3") {
-Tone.Transport.schedule((time) => { tomLo.triggerAttackRelease("A2", "16n", time); }, beatTime);
-Tone.Transport.schedule((time) => { tomHi.triggerAttackRelease("E3", "16n", time); }, beatTime + tripletDelay);
-Tone.Transport.schedule((time) => { kick.triggerAttackRelease("C1", "16n", time); }, beatTime + 2 * tripletDelay);
+at(0, (time) => tomLo.triggerAttackRelease("A2", "16n", time));
+at(tripletDelay, (time) => tomHi.triggerAttackRelease("E3", "16n", time));
+at(2 * tripletDelay, (time) => playKick(time));
 }
 else if (pattern === "FILL_88_S") {
-Tone.Transport.schedule((time) => { snare.triggerAttackRelease("16n", time); snareTone.triggerAttackRelease("G3", "16n", time); }, beatTime);
-Tone.Transport.schedule((time) => { snare.triggerAttackRelease("16n", time); snareTone.triggerAttackRelease("G3", "16n", time); }, beatTime + swingDelay);
+at(0, (time) => playSnare(time));
+at(swingDelay, (time) => playSnare(time));
 }
 else if (pattern === "FILL_88_T") {
-Tone.Transport.schedule((time) => { tomLo.triggerAttackRelease("A2", "16n", time); }, beatTime);
-Tone.Transport.schedule((time) => { tomHi.triggerAttackRelease("E3", "16n", time); }, beatTime + swingDelay);
+at(0, (time) => tomLo.triggerAttackRelease("A2", "16n", time));
+at(swingDelay, (time) => tomHi.triggerAttackRelease("E3", "16n", time));
 }
 else if (pattern === "FILL_88_K") {
-Tone.Transport.schedule((time) => { kick.triggerAttackRelease("C1", "16n", time); }, beatTime);
-Tone.Transport.schedule((time) => { snare.triggerAttackRelease("16n", time); snareTone.triggerAttackRelease("G3", "16n", time); }, beatTime + swingDelay);
+at(0, (time) => playKick(time));
+at(swingDelay, (time) => playSnare(time));
 }
 else if (pattern === "FILL_3_S") {
-Tone.Transport.schedule((time) => { snare.triggerAttackRelease("16n", time); snareTone.triggerAttackRelease("G3", "16n", time); }, beatTime);
-Tone.Transport.schedule((time) => { snare.triggerAttackRelease("16n", time); snareTone.triggerAttackRelease("G3", "16n", time); }, beatTime + tripletDelay);
-Tone.Transport.schedule((time) => { snare.triggerAttackRelease("16n", time); snareTone.triggerAttackRelease("G3", "16n", time); }, beatTime + 2 * tripletDelay);
+[0, 1, 2].forEach(k => at(k * tripletDelay, (time) => playSnare(time)));
 }
 else if (pattern === "FILL_3_T") {
-Tone.Transport.schedule((time) => { tomHi.triggerAttackRelease("E3", "16n", time); }, beatTime);
-Tone.Transport.schedule((time) => { snare.triggerAttackRelease("16n", time); snareTone.triggerAttackRelease("G3", "16n", time); }, beatTime + tripletDelay);
-Tone.Transport.schedule((time) => { tomLo.triggerAttackRelease("A2", "16n", time); }, beatTime + 2 * tripletDelay);
+at(0, (time) => tomHi.triggerAttackRelease("E3", "16n", time));
+at(tripletDelay, (time) => playSnare(time));
+at(2 * tripletDelay, (time) => tomLo.triggerAttackRelease("A2", "16n", time));
 }
 else if (pattern.startsWith("FILL_6_") || pattern.startsWith("FILL_12_")) {
-const parts = pattern.split("_");
-const variant = parts[2];
-const partNum = parseInt(parts[3], 10);
-const type = parts[4];
-
-let notesArr = [];
-if (type === "S") {
-    notesArr = variant.split("").map(char => char === "K" ? "K" : "S");
-} else {
-    const orchMap = {
-        "RLRLRL": ["T1", "S", "T2", "S", "T1", "S"],
-        "RLRLLR": ["S", "T1", "T2", "S", "S", "T1"],
-        "RLLRLL": ["T1", "S", "S", "T2", "S", "S"],
-        "RLLRRL": ["T1", "S", "S", "S", "S", "T1"],
-        "RLRRLL": ["S", "T1", "S", "S", "S", "S"],
-        "RLRRLK": ["T1", "S", "S", "S", "S", "K"],
-        "RRLRLL": ["T1", "T1", "S", "T2", "S", "S"],
-        "RRLLRL": ["T1", "T1", "S", "S", "T2", "S"],
-        "RLRRKK": ["T1", "S", "T2", "T2", "K", "K"],
-        "RLRLLK": ["T1", "S", "T2", "S", "S", "K"],
-        "RRLLRRLLRRLL": ["T1", "T1", "S", "S", "T2", "T2", "S", "S", "T1", "T1", "S", "S"],
-        "KKLLKKLLKKLL": ["K", "K", "S", "S", "K", "K", "S", "S", "K", "K", "S", "S"],
-        "RRKKRRKKRRKK": ["T1", "T1", "K", "K", "T2", "T2", "K", "K", "T1", "T1", "K", "K"]
-    };
-    notesArr = orchMap[variant] || variant.split("").map(char => char === "K" ? "K" : "S");
-}
-
-const startIndex = (partNum - 1) * 3;
-const currentNotes = notesArr.slice(startIndex, startIndex + 3);
-
-currentNotes.forEach((n, idx) => {
-    Tone.Transport.schedule((time) => {
-        if (n === "S") { snare.triggerAttackRelease("16n", time); snareTone.triggerAttackRelease("G3", "16n", time); }
-        else if (n === "T1") { tomHi.triggerAttackRelease("E3", "16n", time); }
-        else if (n === "T2") { tomLo.triggerAttackRelease("A2", "16n", time); }
-        else if (n === "K") { kick.triggerAttackRelease("C1", "16n", time); }
-    }, beatTime + idx * tripletDelay);
+tupletBeat(pattern).inst.forEach((n, idx) => {
+at(idx * tripletDelay, (time) => {
+if (n === "S") playSnare(time);
+else if (n === "T1") tomHi.triggerAttackRelease("E3", "16n", time);
+else if (n === "T2") tomLo.triggerAttackRelease("A2", "16n", time);
+else if (n === "K") playKick(time);
+});
 });
 }
 
 timeAcc += beatSec;
 });
 
+Tone.Transport.loop = loop;
+Tone.Transport.loopStart = countInSec;
 Tone.Transport.loopEnd = timeAcc;
 
 Tone.Transport.schedule((time) => {
@@ -719,7 +1144,7 @@ return (
 <header className="mb-8 flex justify-between items-end">
 <div>
 <h1 className="text-3xl font-bold text-stone-800 tracking-tight">Jazz Drummer's Etude</h1>
-<p className="text-stone-500 mt-1">アンサンブルのキメ（Hits）に対するフィルインの練習用アプリケーション</p>
+<p className="text-stone-500 mt-1">ビッグバンドのキメ（アンサンブル・フィギュア）に対するセットアップとフィルインの練習用アプリケーション</p>
 </div>
 </header>
 
@@ -746,7 +1171,7 @@ className="w-full h-2 bg-stone-200 rounded-lg appearance-none cursor-pointer acc
 {["Hits", "Basic", "Advanced"].map(m => (
 <button
 key={m}
-onClick={() => { setMode(m); setIsPlaying(false); setCurrentBeatDisplay("1-1"); }}
+onClick={() => { stopPlayback(); setMode(m); }}
 className={`flex-1 py-1 px-3 rounded-md text-sm font-medium transition-colors ${mode === m ? 'bg-white shadow text-stone-800' : 'text-stone-500 hover:text-stone-700'}`}
 >
 {m}
@@ -762,7 +1187,7 @@ className={`flex-1 py-1 px-3 rounded-md text-sm font-medium transition-colors ${
 {["Few", "Normal", "Many"].map(m => (
 <button
 key={m}
-onClick={() => { setNumHitsMode(m); setIsPlaying(false); setCurrentBeatDisplay("1-1"); }}
+onClick={() => { stopPlayback(); setNumHitsMode(m); }}
 className={`flex-1 py-1 px-3 rounded-md text-sm font-medium transition-colors ${numHitsMode === m ? 'bg-white shadow text-stone-800' : 'text-stone-500 hover:text-stone-700'}`}
 >
 {m}
@@ -777,46 +1202,11 @@ className={`flex-1 py-1 px-3 rounded-md text-sm font-medium transition-colors ${
 
 {/* Toggles */}
 <div className="flex flex-wrap gap-4 md:gap-6 py-1">
-<label className="flex items-center cursor-pointer">
-<input
-type="checkbox"
-checked={metronome}
-onChange={() => setMetronome(!metronome)}
-className="sr-only peer"
-/>
-<div className="w-11 h-6 bg-stone-200 peer-focus:outline-none rounded-full peer peer-checked:after:translate-x-full peer-checked:after:border-white after:content-[''] after:absolute after:top-[2px] after:left-[2px] after:bg-white after:border-stone-300 after:border after:rounded-full after:h-5 after:w-5 after:transition-all peer-checked:bg-stone-700 relative"></div>
-<span className="ml-3 text-sm font-medium text-stone-600">メトロノーム</span>
-</label>
-<label className="flex items-center cursor-pointer">
-<input
-type="checkbox"
-checked={loop}
-onChange={() => setLoop(!loop)}
-className="sr-only peer"
-/>
-<div className="w-11 h-6 bg-stone-200 peer-focus:outline-none rounded-full peer peer-checked:after:translate-x-full peer-checked:after:border-white after:content-[''] after:absolute after:top-[2px] after:left-[2px] after:bg-white after:border-stone-300 after:border after:rounded-full after:h-5 after:w-5 after:transition-all peer-checked:bg-stone-700 relative"></div>
-<span className="ml-3 text-sm font-medium text-stone-600">ループ再生</span>
-</label>
-<label className="flex items-center cursor-pointer">
-<input
-type="checkbox"
-checked={showSticking}
-onChange={() => setShowSticking(!showSticking)}
-className="sr-only peer"
-/>
-<div className="w-11 h-6 bg-stone-200 peer-focus:outline-none rounded-full peer peer-checked:after:translate-x-full peer-checked:after:border-white after:content-[''] after:absolute after:top-[2px] after:left-[2px] after:bg-white after:border-stone-300 after:border after:rounded-full after:h-5 after:w-5 after:transition-all peer-checked:bg-stone-700 relative"></div>
-<span className="ml-3 text-sm font-medium text-stone-600">手順の表示</span>
-</label>
-<label className="flex items-center cursor-pointer">
-<input
-type="checkbox"
-checked={backing}
-onChange={() => setBacking(!backing)}
-className="sr-only peer"
-/>
-<div className="w-11 h-6 bg-stone-200 peer-focus:outline-none rounded-full peer peer-checked:after:translate-x-full peer-checked:after:border-white after:content-[''] after:absolute after:top-[2px] after:left-[2px] after:bg-white after:border-stone-300 after:border after:rounded-full after:h-5 after:w-5 after:transition-all peer-checked:bg-stone-700 relative"></div>
-<span className="ml-3 text-sm font-medium text-stone-600">Backing</span>
-</label>
+<Toggle checked={metronome} onChange={() => setMetronome(!metronome)} label="メトロノーム" />
+<Toggle checked={clickBackbeat} onChange={() => setClickBackbeat(!clickBackbeat)} label="クリック2・4拍のみ" />
+<Toggle checked={countIn} onChange={() => setCountIn(!countIn)} label="カウントイン" />
+<Toggle checked={loop} onChange={() => setLoop(!loop)} label="ループ再生" />
+<Toggle checked={backing} onChange={() => setBacking(!backing)} label="Backing" />
 </div>
 
 {/* Action Buttons */}
@@ -828,7 +1218,7 @@ className={`flex-1 md:flex-none flex items-center justify-center space-x-2 py-2 
 {isPlaying ? <><Square size={18} /><span>停止</span></> : <><Play size={18} /><span>再生</span></>}
 </button>
 <button
-onClick={() => { Tone.Transport.stop(); setIsPlaying(false); setCurrentBeatDisplay("1-1"); generateBaseSequence(); }}
+onClick={() => { stopPlayback(); generateBaseSequence(); }}
 className="flex-1 md:flex-none flex items-center justify-center space-x-2 py-2 px-6 bg-stone-100 text-stone-600 hover:bg-stone-200 rounded-lg font-bold transition-colors border border-stone-200"
 title="新しく生成"
 >
@@ -851,10 +1241,19 @@ title="新しく生成"
 
 <footer className="mt-8 text-sm text-stone-500">
 <div className="flex flex-wrap gap-4 justify-center items-center mb-4 text-xs">
-<span className="flex items-center gap-1"><span className="font-bold text-lg">^</span> Long Hit (Crash & Kick)</span>
-<span className="flex items-center gap-1"><span className="font-bold text-lg">&gt;</span> Short Hit (Snare Rim-shot & Hi-Hat)</span>
+<span className="flex items-center gap-1"><span className="font-bold text-lg text-red-600">♩</span> 赤：アンサンブルのキメ（どのモードでも同じ位置）</span>
+<span className="flex items-center gap-1">（Basic/Advanced）キメと同じ棒の黒い音符＝叩く楽器：× クラッシュ／第3間 スネア／第1間 キック</span>
+<span className="flex items-center gap-1"><span className="font-bold text-lg">&gt;</span> ロング：書かれた長さまで伸ばす</span>
+<span className="flex items-center gap-1"><span className="font-bold text-lg">^</span> ショート：短く切る</span>
+<span className="flex items-center gap-1"><span className="font-bold text-lg">・</span> （Advanced）黒い音符のスタッカート＝ロングの切り（cut）</span>
+<span className="flex items-center gap-1"><span className="font-bold text-lg">⌒</span> タイ：拍・小節をまたいで伸びる音（プッシュ）</span>
+<span className="flex items-center gap-1"><span className="font-bold text-lg">≡ &lt;</span> （Advanced）長いロングをロール＋クレッシェンドで埋める（スネアの位置＝スネアロール、上の×＝シンバルロール）</span>
 </div>
-<p className="text-center">「Hits」はキメのみ、「Basic」は1〜2拍フィル、「Advanced」は3〜4拍フィルの練習モードです。<br/>※スイングフィールで再生されます。
+<p className="text-center">
+「Hits」はパート譜に書いてあるキメだけ。「Basic」は同じキメへのセットアップと、ロングの間もタイムを止めない処理。<br/>
+「Advanced」はBasicと同じセットアップの前にフィルを足し（キメの間が1拍だけなら3連で埋めてつなぐことも）、ロングの切りもチョーク／スネア／キック（cut）で示し、切りの前やキメの間をゴースト（アクセントのない音符）でつなぐこともあります。<br/>
+Number of Hitsは同じ曲のキメを間引くだけなので、New を押すまで曲は変わりません。<br/>
+※スイングフィールで再生されます。4拍目ウラのヒットは次の小節のコードを先取りします。
 <br/>※Backingのコード進行はE♭△7|Cm7|Fm7|B♭7 (Key=E♭) </p>
 </footer>
 </div>
