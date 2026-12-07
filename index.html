@@ -314,17 +314,24 @@ for (let g = 0; g < 64; g++) {
 const s = f[g];
 if (!s || s.t !== "A" || s.len !== "L") continue;
 // 2拍半以上の長いロングは、ロール＋クレッシェンドで埋めることがある（スネア / シンバル）
+// クラッシュが鳴っているのでロールはスネアで。頭（表）のクラッシュなら、その裏にスネアを1打引っかけてからロール
 if (s.dur >= 5) {
 const rr = mulberry32(seed + g * 6151 + 9)();
-if (rr < 0.6) s.roll = rr < 0.35 ? "S" : "C";
+if (rr < 0.6) {
+s.roll = "S";
+if (g % 2 === 0) s.hook = true;
+}
 }
 const r = g + s.dur;
 const crnd = mulberry32(seed + g * 7907 + 3);
 const cr = crnd(), gr = crnd(), ir2 = crnd();
 const isHoldBeat = (b) => b && b.kind === "hit" && b.slots[0] && b.slots[0].t === "H";
+// ロールしたロングは、切りの拍が次のキメのセットアップ／フィルに取られていてもキックで止める（それがセットアップも兼ねる）
+if (s.roll && r < 64 && r % 2 === 0 && seq[r / 2].kind === "fill") seq[r / 2] = { kind: "time" };
 if (r < 64 && r % 2 === 0 && seq[r / 2].kind === "time") {
 // 切り方はフィギュアごとに固定: チョーク / スネア単音 / キック単音（スネアとキックの同時打ちはしない）
-const pat = cr < 0.4 ? "CUT_CHOKE" : cr < 0.75 ? "CUT_S" : "CUT_K";
+// ロールしたロングはキックで止める。それ以外はチョーク / スネア / キック
+const pat = s.roll ? "CUT_K" : cr < 0.4 ? "CUT_CHOKE" : cr < 0.75 ? "CUT_S" : "CUT_K";
 seq[r / 2] = { kind: "fill", pat };
 // 切りの前の拍（まだ伸ばしている拍）の3連の2・3つ目にゴーストを置いて、切りに勢いをつける
 const pb = seq[r / 2 - 1];
@@ -398,6 +405,7 @@ s.inst = s.len === "L" ? "CK" : "S";
 const ir = mulberry32(seed + g * 4271 + 1)();
 // スネアとキックの同時打ちは避ける。クラッシュはキックかスネアのどちらかと
 s.inst = s.len === "L" ? (ir < 0.55 ? "CK" : "CS") : (ir < 0.6 ? "S" : "K");
+if (s.roll) s.inst = "CK"; // ロールの頭はクラッシュ＋キック（スネアは引っかけ／ロールで）
 }
 }
 }
@@ -722,6 +730,15 @@ continue;
 }
 }
 
+if (startsRoll && s0.hook && s1 && s1.t === "H") {
+// ロールの頭: クラッシュ（表）＋その裏にスネアの引っかけ
+const n0 = attackNote(s0, "8", row);
+const n1 = new VF.StaveNote({ keys: ["c/5"], duration: "8", stem_direction: 1 });
+notes.push(n0, n1);
+beams.push(new VF.Beam([n0, n1]));
+b++;
+continue;
+}
 if (sustains) {
 // 4分（アタック or タイ）
 notes.push(mk("4"));
@@ -1049,16 +1066,18 @@ if (s.t === "A") {
 // 4拍目ウラは次の小節のコードを先取り（アンティシペーション）
 const chord = (beatInMeasure === 3 && k === 1) ? nextChord : currentChord;
 Tone.Transport.schedule((time) => playHit(time, s, chord), t);
+if (s.hook) Tone.Transport.schedule((time) => playSnare(time, 0.6), t + swingDelay); // 引っかけ
 if (s.roll) {
-// 切りの直前までロール（1拍6打）、音量を上げていく
+// 切りの直前までロール: 3連のダブルストローク（RR LL RR …）＝1拍6打、だんだん大きく
 const g = index * 2 + k;
 const rel = g + s.dur;
 const relTime = countInSec + Math.floor(rel / 2) * beatSec + (rel % 2 ? swingDelay : 0);
 const rollStart = countInSec + (Math.floor(g / 2) + 1) * beatSec; // 譜面どおり、頭の次の拍からロール
-const step = beatSec / 6;
+const step = beatSec / 6; // 3連の1つを2打に割る
 const n = Math.max(0, Math.floor((relTime - rollStart) / step));
 for (let q = 0; q < n; q++) {
-const vel = 0.15 + 0.85 * ((q + 1) / n);
+const cresc = 0.2 + 0.8 * ((q + 1) / n);
+const vel = cresc * (q % 2 === 0 ? 1.0 : 0.75); // ダブルの1打目（3連の位置）を強く、2打目を少し弱く
 Tone.Transport.schedule((time) => {
 if (s.roll === "S") playSnare(time, vel * 0.8);
 else hihat.triggerAttackRelease(200, "32n", time, vel);
@@ -1289,7 +1308,7 @@ title="新しく生成"
 <span className="flex items-center gap-1"><span className="font-bold text-lg">^</span> ショート：短く切る</span>
 <span className="flex items-center gap-1"><span className="font-bold text-lg">・</span> （Advanced）黒い音符のスタッカート＝ロングの切り（cut）</span>
 <span className="flex items-center gap-1"><span className="font-bold text-lg">⌒</span> タイ：拍・小節をまたいで伸びる音（プッシュ）</span>
-<span className="flex items-center gap-1"><span className="font-bold text-lg">≡ &lt;</span> （Advanced）長いロングをロール＋クレッシェンドで埋める（スネアの位置＝スネアロール、上の×＝シンバルロール）</span>
+<span className="flex items-center gap-1"><span className="font-bold text-lg">≡ &lt;</span> （Advanced）長いロングはクラッシュの裏にスネアを引っかけて、スネアロール＋クレッシェンド → キックで止める</span>
 </div>
 <p className="text-center">
 「Hits」はパート譜に書いてあるキメだけ。「Basic」は同じキメへのセットアップと、ロングの間もタイムを止めない処理。<br/>
